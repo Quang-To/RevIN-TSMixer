@@ -1,0 +1,20 @@
+{
+  "arms": "tsmixer@none,tsmixer@promo,tsmixer@shuffled,tsmixer@driver,tsmixer@promo-trev,tsmixer,nbeats",
+  "betas": "0,0.25,0.5,1,2",
+  "tune_beta": 1.0,
+  "tuning_seeds": "1000,1001,1002",
+  "n_eval_seeds": 100,
+  "eval_seed_start": 0,
+  "n_trials": 50,
+  "epochs": 200,
+  "patience": 25,
+  "exog_scale": "constant",
+  "promo_source": "real",
+  "exog_lag": 1,
+  "noise_scale": 1.0,
+  "tsmixer_norm": "layer2d",
+  "n_jobs": 14,
+  "n_boot": 2000,
+  "output_dir": "results/exog_ablation",
+  "analyze_only": false
+}

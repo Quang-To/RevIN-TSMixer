@@ -101,15 +101,30 @@ def calibration_coverage(
 
     coverage = {}
     errors = []
+    level_indices = {}
     for i, tau in enumerate(levels):
         actual_coverage = float(np.mean(yt <= qm[:, i]))
         lbl = f"P{int(tau*100)}"
         coverage[f"coverage_{lbl}"] = actual_coverage
         coverage[f"expected_{lbl}"] = float(tau)
         errors.append(abs(actual_coverage - tau))
+        level_indices[float(tau)] = i
 
     coverage["mean_calibration_error"] = float(np.mean(errors))
     coverage["ECE"] = coverage["mean_calibration_error"]
+
+    for lower, upper in ((0.05, 0.95), (0.10, 0.90), (0.25, 0.75)):
+        lower_idx = level_indices.get(lower)
+        upper_idx = level_indices.get(upper)
+        if lower_idx is None or upper_idx is None:
+            continue
+        lower_q, upper_q = qm[:, lower_idx], qm[:, upper_idx]
+        interval = f"P{int(lower * 100)}_P{int(upper * 100)}"
+        coverage[f"interval_coverage_{interval}"] = float(
+            np.mean((yt >= lower_q) & (yt <= upper_q))
+        )
+        coverage[f"mean_interval_width_{interval}"] = float(np.mean(upper_q - lower_q))
+
     return coverage
 
 

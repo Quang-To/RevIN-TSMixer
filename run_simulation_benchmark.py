@@ -120,6 +120,10 @@ def parse_args():
                         help="Hệ số nhân sigma innovation (quét SNR, vd 0.5,1,2,4)")
     parser.add_argument("--exog_beta", type=float, default=DEFAULT_SCENARIO_PARAMS["exog_beta"],
                         help="Cường độ driver ngoại sinh trễ trong S6 (đơn vị k*sigma)")
+    parser.add_argument("--exog_scale", choices=["constant", "sigma_t"], default=DEFAULT_SCENARIO_PARAMS["exog_scale"],
+                        help="S6: biên độ promo cố định (beta*k*sigma_post) hoặc tỷ lệ sigma_t (thiết kế cũ)")
+    parser.add_argument("--promo_source", choices=["real", "synthetic"], default=DEFAULT_SCENARIO_PARAMS["promo_source"],
+                        help="S6: promo thật (cố định mọi seed) hoặc tổng hợp theo seed (block bootstrap)")
     parser.add_argument("--season_period", type=int, default=24,
                         help="Chu kỳ mùa vụ P dùng để hiệu chỉnh DGP nền")
     parser.add_argument("--calib_end", type=int, default=None,
@@ -133,6 +137,43 @@ def parse_args():
 # 2. DATASET LOADER UTILITY
 # ==============================================================================
 
+MULTIVARIATE_BASES = ("tsmixer", "dlinear")
+# Bộ đặc trưng cho ablation ngoại sinh. 'top6' = hành vi cũ (6 biến tương quan cao nhất, chọn lại theo seed).
+FEATURE_SET_COLUMNS = {
+    "none": [],                      # chỉ Quantity (F=1)
+    "promo": ["PromotionAmount"],    # Quantity + PromotionAmount thô
+    "shuffled": ["PromotionAmount"],  # placebo: promo bị hoán vị theo thời gian
+    "driver": ["PromoDriver"],       # biểu diễn 'oracle' g(z) của driver (khử trend + tanh)
+}
+
+
+def parse_model_spec(name: str) -> Tuple[str, str, bool]:
+    """'<base>[@<feature_set>][-trev]' -> (base, feature_set, revin_exog).
+    Ví dụ: 'tsmixer' (top6), 'tsmixer@promo', 'tsmixer@promo-trev' (RevIN chỉ trên target), 'nbeats'."""
+    spec = name.lower().strip()
+    revin_exog = True
+    if spec.endswith("-trev"):
+        spec, revin_exog = spec[:-5], False
+    base, _, fs = spec.partition("@")
+    if base in MULTIVARIATE_BASES:
+        fs = fs or "top6"
+        if fs != "top6" and fs not in FEATURE_SET_COLUMNS:
+            raise ValueError(f"Bộ đặc trưng không hợp lệ '{fs}' trong '{name}'")
+    elif fs:
+        raise ValueError(f"Mô hình đơn biến '{base}' không nhận bộ đặc trưng ('{name}')")
+    return base, fs or "none", revin_exog
+
+
+def exog_frame(df_base: pd.DataFrame, meta: dict) -> pd.DataFrame:
+    """Bảng ngoại sinh mà mô hình được thấy cho một realization: với S6, PromotionAmount là chuỗi promo đã
+    dùng để sinh dữ liệu (thật hoặc tổng hợp theo seed) và PromoDriver = g(z) chưa trễ."""
+    if "promo_raw" not in meta:
+        return df_base
+    df = df_base.iloc[:meta["n"]].copy()
+    df["PromotionAmount"] = meta["promo_raw"]
+    df["PromoDriver"] = meta["driver_g"]
+    return df
+
 def prepare_dataloaders(
     y: np.ndarray,
     df_full: pd.DataFrame,
@@ -142,13 +183,31 @@ def prepare_dataloaders(
     train_end: int = 84,
     val_end: int = 96,
     test_end: int = 120,
+    shuffle_seed: int = 0,
 ):
     """Tạo DataLoader cho Train, Val, Test đảm bảo đúng quy chuẩn tỷ lệ descaling."""
     scale = float(y[:train_end].mean())
     ys = y / scale
-    is_multi = model_name.lower() in ("tsmixer", "dlinear")
+    base, feature_set, _ = parse_model_spec(model_name)
+    is_multi = base in MULTIVARIATE_BASES
 
-    if is_multi:
+    if is_multi and feature_set != "top6":
+        n = len(y)
+        y_std = float(y[:train_end].std()) or 1.0
+        chans = [y / y_std]
+        for c in FEATURE_SET_COLUMNS[feature_set]:
+            x = df_full[c].to_numpy(dtype=float)[:n]
+            if feature_set == "shuffled":
+                x = np.random.default_rng([shuffle_seed, 7]).permutation(x)
+            mu, sd = float(x[:train_end].mean()), float(x[:train_end].std()) or 1.0
+            chans.append((x - mu) / sd)
+        Xs = np.column_stack(chans)
+        descale = y_std
+        train_ds = MultiWindowDataset(Xs, lookback, 1, (0, train_end))
+        val_ds = MultiWindowDataset(Xs, lookback, 1, (train_end, val_end))
+        test_ds = MultiWindowDataset(Xs, lookback, 1, (val_end, test_end))
+        n_features = Xs.shape[1]
+    elif is_multi:
         from src.data.data_loader import EXOG_COLS
         # Mô hình chỉ thấy biến ngoại sinh tới t-1, nên xếp hạng theo max(|corr lag 0|, |corr lag 1|) trên Train.
         y_tr = pd.Series(y[:train_end])
@@ -184,6 +243,27 @@ def prepare_dataloaders(
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
 
     return train_loader, val_loader, test_loader, descale, n_features
+
+
+# Kiểu chuẩn hóa trong khối TSMixer: 'layer' (chỉ trục kênh, hành vi cũ) hoặc 'layer2d' (thời gian x kênh,
+# như bài báo gốc). Đặt qua --tsmixer_norm; ablation ngoại sinh bắt buộc dùng 'layer2d' vì F nhỏ.
+TSMIXER_NORM = "layer"
+
+
+def build_from_spec(model_name: str, lookback: int, n_feat: int, hidden_size: int, n_layers: int,
+                    dropout: float, revin_affine: bool, n_stacks: int = 2, n_blocks: int = 2):
+    base, _, revin_exog = parse_model_spec(model_name)
+    if base in MULTIVARIATE_BASES:
+        return build_model_multi(
+            name="tsmixer", lookback=lookback, n_features=n_feat, horizon=1,
+            hidden_size=hidden_size, n_layers=n_layers, dropout=dropout, revin_affine=revin_affine,
+            revin_exog=revin_exog, norm=TSMIXER_NORM,
+        )
+    return build_model(
+        name=base, lookback=lookback, horizon=1,
+        hidden_size=hidden_size, n_layers=n_layers, dropout=dropout,
+        revin_affine=revin_affine, n_stacks=n_stacks, n_blocks=n_blocks
+    )
 
 
 # ==============================================================================
@@ -268,10 +348,10 @@ def robust_multi_seed_hpo(
         meta = {}
         y_sim, _ = simulate_by_key(scenario_key, df_base, n_samples, base_stats, seed=ts, meta=meta,
                                    **(sim_kwargs or {}))
-        tuning_datasets.append((y_sim, ts))
+        tuning_datasets.append((y_sim, ts, exog_frame(df_base, meta)))
 
     def objective(trial: optuna.Trial) -> float:
-        params = sample_params(trial, model_type=model_name)
+        params = sample_params(trial, model_type=parse_model_spec(model_name)[0])
         lookback = params["seq_length"]
         lr = params["lr"]
         batch_size = params["batch_size"]
@@ -283,24 +363,15 @@ def robust_multi_seed_hpo(
         revin_affine = params.get("revin_affine", True)
 
         seed_val_losses = []
-        for y_sim, seed_val in tuning_datasets:
+        for y_sim, seed_val, df_exog in tuning_datasets:
             set_seed(seed_val)
             train_loader, val_loader, _, _, n_feat = prepare_dataloaders(
-                y=y_sim, df_full=df_base, lookback=lookback, batch_size=batch_size,
-                model_name=model_name, train_end=84, val_end=96, test_end=n_samples
+                y=y_sim, df_full=df_exog, lookback=lookback, batch_size=batch_size,
+                model_name=model_name, train_end=84, val_end=96, test_end=n_samples,
+                shuffle_seed=seed_val,
             )
-
-            if model_name.lower() in ("tsmixer", "dlinear"):
-                model = build_model_multi(
-                    name="tsmixer", lookback=lookback, n_features=n_feat, horizon=1,
-                    hidden_size=hidden_size, n_layers=n_layers, dropout=dropout, revin_affine=revin_affine
-                ).to(device)
-            else:
-                model = build_model(
-                    name=model_name.lower(), lookback=lookback, horizon=1,
-                    hidden_size=hidden_size, n_layers=n_layers, dropout=dropout,
-                    revin_affine=revin_affine, n_stacks=n_stacks, n_blocks=n_blocks
-                ).to(device)
+            model = build_from_spec(model_name, lookback, n_feat, hidden_size, n_layers, dropout,
+                                    revin_affine, n_stacks, n_blocks).to(device)
 
             val_l = train_and_eval_val_loss(
                 model=model, train_loader=train_loader, val_loader=val_loader,
@@ -364,20 +435,11 @@ def train_and_eval_single_seed(
 
     train_loader, val_loader, test_loader, descale, n_feat = prepare_dataloaders(
         y=y, df_full=df_full, lookback=lookback, batch_size=batch_size,
-        model_name=model_name, train_end=train_end, val_end=val_end, test_end=test_end
+        model_name=model_name, train_end=train_end, val_end=val_end, test_end=test_end,
+        shuffle_seed=seed,
     )
-
-    if model_name.lower() in ("tsmixer", "dlinear"):
-        model = build_model_multi(
-            name="tsmixer", lookback=lookback, n_features=n_feat, horizon=1,
-            hidden_size=hidden_size, n_layers=n_layers, dropout=dropout, revin_affine=revin_affine
-        ).to(device)
-    else:
-        model = build_model(
-            name=model_name.lower(), lookback=lookback, horizon=1,
-            hidden_size=hidden_size, n_layers=n_layers, dropout=dropout,
-            revin_affine=revin_affine, n_stacks=n_stacks, n_blocks=n_blocks
-        ).to(device)
+    model = build_from_spec(model_name, lookback, n_feat, hidden_size, n_layers, dropout,
+                            revin_affine, n_stacks, n_blocks).to(device)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     q_tensor = torch.tensor(DEFAULT_QUANTILE_LEVELS, dtype=torch.float32, device=device)
@@ -455,7 +517,14 @@ def train_and_eval_single_seed(
         "total_cost": tc,
         "fill_rate": tc_comp.get("fill_rate", 1.0),
         "ece": cov.get("mean_calibration_error", 0.0),
-        "cov90": cov.get("coverage_P95", 0.0) - cov.get("coverage_P5", 0.0),
+        "cov90": cov.get("interval_coverage_P5_P95", 0.0),
+        **{
+            key: value
+            for key, value in cov.items()
+            if key.startswith("coverage_")
+            or key.startswith("interval_coverage_")
+            or key.startswith("mean_interval_width_")
+        },
     }
 
 
@@ -690,7 +759,8 @@ def main():
     base_stats = get_base_statistics(df_base, season_period=args.season_period, calib_end=args.calib_end,
                                      regime_break=args.regime_break)
     oracle_dgp = OracleDGP(df_base)
-    sim_kwargs = {"noise_scale": args.noise_scale, "exog_beta": args.exog_beta}
+    sim_kwargs = {"noise_scale": args.noise_scale, "exog_beta": args.exog_beta,
+                  "exog_scale": args.exog_scale, "promo_source": args.promo_source}
     SCENARIO_SPECIFICATIONS.clear()
     SCENARIO_SPECIFICATIONS.update(scenario_specifications(base_stats, **sim_kwargs))
     with open(specs_json_path, "w", encoding="utf-8") as f:
@@ -833,7 +903,7 @@ def main():
                     model_name = md,
                     params     = fixed_params,
                     y          = y_sim,
-                    df_full    = df_base,
+                    df_full    = exog_frame(df_base, meta),
                     seed       = eval_seed,
                     epochs     = args.epochs,
                     patience   = args.patience,
@@ -873,6 +943,13 @@ def main():
                     "fill_rate": res["fill_rate"],
                     "ece": res["ece"],
                     "cov90": res["cov90"],
+                    **{
+                        key: value
+                        for key, value in res.items()
+                        if key.startswith("coverage_")
+                        or key.startswith("interval_coverage_")
+                        or key.startswith("mean_interval_width_")
+                    },
                 })
 
             if (s_idx + 1) % 5 == 0 or s_idx == len(eval_seeds) - 1:

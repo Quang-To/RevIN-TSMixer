@@ -12,6 +12,11 @@ class _TSMixerBlock(nn.Module):
         if norm == "batch":
             self.norm1 = nn.BatchNorm2d(1)
             self.norm2 = nn.BatchNorm2d(1)
+        elif norm == "layer2d":
+            # Như TSMixer gốc (Chen et al., 2023): LayerNorm trên cả trục thời gian và kênh.
+            # 'layer' (chỉ trục kênh) suy biến khi ít kênh: F=1 -> luôn 0, F=2 -> chỉ còn dấu ±1.
+            self.norm1 = nn.LayerNorm([lookback, n_channels])
+            self.norm2 = nn.LayerNorm([lookback, n_channels])
         else:
             self.norm1 = nn.LayerNorm(n_channels)
             self.norm2 = nn.LayerNorm(n_channels)
@@ -60,7 +65,8 @@ class ForecastModel(nn.Module):
 
     def __init__(self, seq_length: int, ff_dim: int, dropout: float, pred_len: int = 1,
                  n_block: int = 3, n_features: int = 7, quantiles: list = DEFAULT_QUANTILES,
-                 target_idx: int = 0, revin_affine: bool = False, norm: str = "layer", **kwargs):
+                 target_idx: int = 0, revin_affine: bool = False, norm: str = "layer",
+                 revin_exog: bool = True, **kwargs):
         super().__init__()
         self.seq_length = seq_length
         self.pred_len = pred_len
@@ -68,7 +74,7 @@ class ForecastModel(nn.Module):
         self.n_quantiles = len(quantiles)
         self.target_idx = target_idx
 
-        self.revin = RevINMulti(n_features, target_idx=target_idx, affine=revin_affine)
+        self.revin = RevINMulti(n_features, target_idx=target_idx, affine=revin_affine, norm_exog=revin_exog)
         self.core = _TSMixerCoreMulti(
             lookback=seq_length,
             n_features=n_features,

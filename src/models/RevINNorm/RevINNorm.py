@@ -38,15 +38,18 @@ class RevIN(nn.Module):
 
 class RevINMulti(nn.Module):
     """RevIN đa kênh: chuẩn hóa mỗi kênh theo mean/std của chính nó (B, L, F).
-    Đảo ngược CHỈ cho kênh mục tiêu (target_idx) khi xuất quantile."""
+    Đảo ngược CHỈ cho kênh mục tiêu (target_idx) khi xuất quantile.
+    norm_exog=False: chỉ chuẩn hóa kênh mục tiêu, kênh ngoại sinh giữ nguyên mức tuyệt đối
+    (đã chuẩn hóa toàn cục ở pipeline dữ liệu)."""
 
     def __init__(self, n_features: int, target_idx: int = 0, affine: bool = False,
-                 eps: float = 1e-5):
+                 eps: float = 1e-5, norm_exog: bool = True):
         super().__init__()
         self.n_features = n_features
         self.target_idx = target_idx
         self.affine = affine
         self.eps = eps
+        self.norm_exog = norm_exog
         if affine:
             self.gamma = nn.Parameter(torch.ones(n_features))
             self.beta = nn.Parameter(torch.zeros(n_features))
@@ -54,6 +57,11 @@ class RevINMulti(nn.Module):
     def normalize(self, x: torch.Tensor) -> torch.Tensor:  # (B, L, F)
         self._mean = x.mean(dim=1, keepdim=True).detach()                       # (B, 1, F)
         self._std = torch.sqrt(x.var(dim=1, keepdim=True, unbiased=False) + self.eps).detach()
+        if not self.norm_exog:
+            keep = torch.zeros(1, 1, x.shape[-1], dtype=torch.bool, device=x.device)
+            keep[..., self.target_idx] = True
+            self._mean = torch.where(keep, self._mean, torch.zeros_like(self._mean))
+            self._std = torch.where(keep, self._std, torch.ones_like(self._std))
         out = (x - self._mean) / self._std
         if self.affine:
             out = out * self.gamma + self.beta

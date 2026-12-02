@@ -34,12 +34,9 @@ def _attach_inventory_metrics(metrics: dict, total_cost: float, components: dict
     metrics["cycle_service_level"] = components.get("cycle_service_level", np.nan)
     metrics["Cycle_Service_Level"] = metrics["cycle_service_level"]
     metrics["ECE"] = metrics.get("mean_calibration_error", np.nan)
-    metrics["Cov_P5_P95"] = metrics.get("coverage_P95", 0.0) - metrics.get("coverage_P5", 0.0)
-    metrics["Cov_P10_P90"] = metrics.get("coverage_P90", 0.0) - metrics.get("coverage_P10", 0.0)
-    metrics["Cov_P25_P75"] = metrics.get("coverage_P75", 0.0) - metrics.get("coverage_P25", 0.0)
-    metrics["interval_coverage_P5_P95"] = metrics["Cov_P5_P95"]
-    metrics["interval_coverage_P10_P90"] = metrics["Cov_P10_P90"]
-    metrics["interval_coverage_P25_P75"] = metrics["Cov_P25_P75"]
+    metrics["Cov_P5_P95"] = metrics.get("interval_coverage_P5_P95", np.nan)
+    metrics["Cov_P10_P90"] = metrics.get("interval_coverage_P10_P90", np.nan)
+    metrics["Cov_P25_P75"] = metrics.get("interval_coverage_P25_P75", np.nan)
 
 
 class BaseTrainer(ABC):

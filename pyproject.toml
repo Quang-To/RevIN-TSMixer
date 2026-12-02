@@ -33,7 +33,7 @@ py-modules = ["config", "main"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-ra"
+addopts = "-ra -p no:platformdirs"
 
 [tool.ruff]
 line-length = 100

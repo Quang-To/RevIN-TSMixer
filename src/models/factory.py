@@ -40,13 +40,13 @@ def build_model(name: str, lookback: int, horizon: int = 1, n_quantiles: int = l
 def build_model_multi(name: str, lookback: int, n_features: int, horizon: int = 1,
                       n_quantiles: int = len(DEFAULT_QUANTILES), hidden_size: int = 256,
                       n_layers: int = 3, dropout: float = 0.1, revin_affine: bool = False,
-                      **kw) -> nn.Module:
+                      revin_exog: bool = True, norm: str = "layer", **kw) -> nn.Module:
     name = name.lower()
     if name == "tsmixer":
         return ForecastModel(
             seq_length=lookback, ff_dim=hidden_size, dropout=dropout,
             pred_len=horizon, n_block=n_layers, n_features=n_features,
-            revin_affine=revin_affine,
+            revin_affine=revin_affine, revin_exog=revin_exog, norm=norm,
         )
     else:
         raise ValueError(f"Mô hình đa biến không hỗ trợ: {name}")

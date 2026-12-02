@@ -1,9 +1,3 @@
-"""Public facade for calibrated demand simulation.
-
-The implementation is split into calibration, scenario, oracle, and validation
-modules. Existing imports from ``src.data.simulate`` remain supported.
-"""
-
 import sys
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")

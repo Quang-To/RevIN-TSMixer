@@ -109,6 +109,10 @@ Evaluate simulation-selected hyperparameters on the real dataset:
 python evaluate_standard_dataset.py --models all --seeds 0,1,2
 ```
 
+```powershell
+python run_exog_ablation.py --n_trials 50 --n_eval_seeds 100 --betas 0,0.25,0.5,1,2 --n_jobs 14 --output_dir results/exog_ablation
+```
+
 ## Results
 
 The checked-in reports are generated artifacts, not marketing claims:

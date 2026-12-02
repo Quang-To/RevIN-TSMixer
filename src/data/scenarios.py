@@ -1,10 +1,6 @@
-"""Scenario definitions and calibrated stochastic demand generation."""
-
 import warnings
-
 import numpy as np
 import pandas as pd
-
 from .calibration import base_mean_path, detrended_promo_driver, month_index, sigma_path
 
 SCENARIO_KEYS = ("s1", "s2", "s3", "s4", "s5", "s6")
@@ -28,6 +24,8 @@ DEFAULT_SCENARIO_PARAMS = {
     "break_window": (0.70, 0.80),
     "exog_beta": 1.0,
     "exog_lag": 1,
+    "exog_scale": "constant",   # 'constant' | 'sigma_t' (thiết kế cũ)
+    "promo_source": "real",     # 'real' | 'synthetic' (block bootstrap theo seed)
 }
 
 BURN_IN = 120
@@ -52,27 +50,32 @@ def _simulate_core(m_t: np.ndarray, scale_t: np.ndarray, eps: np.ndarray, eps_bu
         warnings.warn(f"{n_clipped} giá trị âm bị clip về 0.", RuntimeWarning)
     return np.maximum(y_raw, 0.0), m_t + cond[nb:], n_clipped
 
-
-def _driver_series(df_template: pd.DataFrame, n: int, base_stats: dict, lag: int) -> np.ndarray:
-    if n <= base_stats["n"]:
-        z = base_stats["z_promo"][:n]
-    else:
-        assert len(df_template) >= n, "df_template phải có ít nhất n dòng (dùng bảng ngoại sinh đã mở rộng)."
-        z = detrended_promo_driver(df_template["PromotionAmount"].to_numpy(dtype=float)[:n])
+def _driver_transform(z: np.ndarray) -> np.ndarray:
+    """g(z) = std(tanh z): biến đổi phi tuyến bão hòa của promo đã khử trend (chuẩn hóa mean 0, std 1)."""
     g = np.tanh(z)
-    g = (g - g.mean()) / (g.std() + 1e-12)
-    out = np.zeros(n)
-    out[lag:] = g[:n - lag] if lag > 0 else g
+    return (g - g.mean()) / (g.std() + 1e-12)
+
+
+def _lag(x: np.ndarray, lag: int) -> np.ndarray:
+    out = np.zeros_like(x)
+    out[lag:] = x[:len(x) - lag] if lag > 0 else x
     return out
 
 
+def _synthetic_promo(df_template: pd.DataFrame, n: int, rng: np.random.Generator, block: int = 6) -> np.ndarray:
+    """PromotionAmount tổng hợp cho từng seed: trend tuyến tính của chuỗi thật + circular block bootstrap
+    phần dư đã khử trend (giữ phân phối biên lệch phải và tự tương quan ngắn hạn của promo thật)."""
+    promo = df_template["PromotionAmount"].to_numpy(dtype=float)
+    t_r = np.arange(len(promo))
+    slope, inter = np.polyfit(t_r, promo, 1)
+    resid = promo - (inter + slope * t_r)
+    m = len(resid)
+    starts = rng.integers(0, m, size=int(np.ceil(n / block)))
+    idx = np.concatenate([(s + np.arange(block)) % m for s in starts])[:n]
+    return inter + slope * np.arange(n) + resid[idx]
+
 def simulate_by_key(key: str, df_template: pd.DataFrame, n: int, base_stats: dict, seed: int = 42,
                     meta: dict | None = None, **overrides):
-    """
-    Sinh một realization của kịch bản `key`. Trả về (y, extra):
-      extra = None | {"break_t", "shift"} (s4) | {"break_t", "slope_change"} (s5) | {"exog_r2"} (s6) | {...}
-    Nếu `meta` là dict, hàm điền thông tin cần cho OracleDGP.
-    """
     if key not in SCENARIO_KEYS:
         raise ValueError(f"Kịch bản không hợp lệ: {key}")
     prm = {**DEFAULT_SCENARIO_PARAMS, **overrides}
@@ -85,6 +88,7 @@ def simulate_by_key(key: str, df_template: pd.DataFrame, n: int, base_stats: dic
     s_t = np.ones(n)
     pool = base_stats["innov_pool"]
     extra = None
+    exog_meta = {}
 
     if key == "s3":
         nu = float(prm["t_df"])
@@ -119,9 +123,30 @@ def simulate_by_key(key: str, df_template: pd.DataFrame, n: int, base_stats: dic
 
     elif key == "s6":
         beta = float(prm["exog_beta"])
-        drv = _driver_series(df_template, n, base_stats, int(prm["exog_lag"]))
-        m_t += beta * sigma_t * drv
-        extra = {"exog_beta": beta, "exog_share_of_innov_var": beta ** 2 / (1.0 + beta ** 2)}
+        lag = int(prm["exog_lag"])
+        if prm["promo_source"] == "synthetic":
+            promo_raw = _synthetic_promo(df_template, n, np.random.default_rng([seed, 2]))
+            g = _driver_transform(detrended_promo_driver(promo_raw))
+        elif prm["promo_source"] == "real":
+            promo_raw = df_template["PromotionAmount"].to_numpy(dtype=float)[:n]
+            g = _driver_transform(base_stats["z_promo"][:n] if n <= base_stats["n"]
+                                  else detrended_promo_driver(promo_raw))
+        else:
+            raise ValueError(f"promo_source không hợp lệ: {prm['promo_source']}")
+        drv = _lag(g, lag)
+        # 'constant' (mặc định): biên độ cố định = beta*k*sigma_post -> hiệu ứng promo có đơn vị số lượng cố định
+        #   (độ co giãn dừng), beta = tỷ lệ tín hiệu/nhiễu trong giai đoạn đánh giá (val/test thuộc chế độ post).
+        # 'sigma_t' (thiết kế cũ): biên độ tỷ lệ với sigma_t -> hệ số promo thay đổi ~20 lần qua điểm gãy tau.
+        if prm["exog_scale"] == "constant":
+            amp_t = np.full(n, beta * k * base_stats["sigma_post"])
+        elif prm["exog_scale"] == "sigma_t":
+            amp_t = beta * sigma_t
+        else:
+            raise ValueError(f"exog_scale không hợp lệ: {prm['exog_scale']}")
+        m_t += amp_t * drv
+        extra = {"exog_beta": beta, "exog_share_of_innov_var_post": beta ** 2 / (1.0 + beta ** 2),
+                 "exog_scale": prm["exog_scale"], "promo_source": prm["promo_source"]}
+        exog_meta = {"promo_raw": promo_raw, "driver_g": g, "driver_lagged": drv, "exog_amp": amp_t}
 
     scale_t = sigma_t * s_t
     tau = base_stats["regime_break"]
@@ -131,9 +156,8 @@ def simulate_by_key(key: str, df_template: pd.DataFrame, n: int, base_stats: dic
 
     if meta is not None:
         meta.update(key=key, n=n, cond_mean=cond_mean, scale=scale_t, innov=innov,
-                    n_clipped=n_clipped, params=prm, extra=extra)
+                    n_clipped=n_clipped, params=prm, extra=extra, **exog_meta)
     return y, extra
-
 
 def scenario_specifications(base_stats: dict, **overrides) -> dict:
     prm = {**DEFAULT_SCENARIO_PARAMS, **overrides}
@@ -179,9 +203,12 @@ def scenario_specifications(base_stats: dict, **overrides) -> dict:
                               "sign": "ngẫu nhiên ±"},
                "rationale": "Gãy trend quanh ranh giới train/val: mô hình phải ngoại suy độ dốc mới."},
         "s6": {"name": SCENARIO_NAMES["s6"],
-               "dgp_formula": r"\text{Base},\ m_t\mathrel{+}=\beta k\sigma_t\,\tilde g(z_{t-\ell}),\ \tilde g=\text{std}(\tanh z)",
+               "dgp_formula": (r"\text{Base},\ m_t\mathrel{+}=\beta k\sigma_{\text{post}}\,\tilde g(z_{t-\ell}),\ \tilde g=\text{std}(\tanh z)"
+                               if prm["exog_scale"] == "constant" else
+                               r"\text{Base},\ m_t\mathrel{+}=\beta k\sigma_t\,\tilde g(z_{t-\ell}),\ \tilde g=\text{std}(\tanh z)"),
                "parameters": {"beta (exog_beta)": prm["exog_beta"], "lag": prm["exog_lag"],
+                              "exog_scale": prm["exog_scale"], "promo_source": prm["promo_source"],
                               "driver": "PromotionAmount khử trend tuyến tính, chuẩn hóa median/IQR",
-                              "share of innovation variance": round(prm["exog_beta"] ** 2 / (1 + prm["exog_beta"] ** 2), 2)},
+                              "share of innovation variance (post regime)": round(prm["exog_beta"] ** 2 / (1 + prm["exog_beta"] ** 2), 2)},
                "rationale": "Đo lợi ích của mixing đa biến: chỉ mô hình nhìn thấy biến ngoại sinh trễ mới khai thác được phần tín hiệu này."},
     }

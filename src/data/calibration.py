@@ -175,7 +175,6 @@ def get_base_statistics(df_base: pd.DataFrame, season_period: int = 24, max_ar_o
     t_res = np.concatenate(t_res)
     pool = (res_unit - res_unit.mean()) / res_unit.std(ddof=0)
 
-    # (c) Pattern phương sai theo tháng (cho S2) trên phần dư đã khử chế độ, chuẩn hóa mean(h^2) = 1
     res_months = month_idx[:n_c][t_res]
     rms =np.array([np.sqrt(np.mean(res_unit[res_months == mth] ** 2)) if np.any(res_months == mth) else np.nan
                     for mth in range(1, 13)])
@@ -212,13 +211,7 @@ def get_base_statistics(df_base: pd.DataFrame, season_period: int = 24, max_ar_o
         "kurtosis": float(stats.kurtosis(y_all, fisher=True, bias=False)),
     }
 
-
 def base_mean_path(n: int, base_stats: dict) -> np.ndarray:
     X = fourier_design(np.arange(n), base_stats["season_period"], base_stats["n_harmonics"],
                        trend_cap=base_stats["n"] - 1)
     return X @ base_stats["beta"]
-
-
-# ==============================================================================
-# 2. LÕI MÔ PHỎNG
-# ==============================================================================

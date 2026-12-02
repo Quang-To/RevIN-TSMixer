@@ -8,6 +8,7 @@ import pandas as pd
 from .calibration import get_base_statistics
 from .oracle import OracleDGP
 from .scenarios import SCENARIO_KEYS, SCENARIO_NAMES, simulate_by_key
+from src.utils.metrics import calibration_coverage
 
 def _acf(y: np.ndarray, lag: int) -> float:
     return float(pd.Series(y).autocorr(lag))
@@ -44,21 +45,30 @@ def run_monte_carlo_validation(df_base: pd.DataFrame, n_seeds: int = 100, base_s
     rows = {}
     for key in SCENARIO_KEYS:
         acc = {c: [] for c in ("mean", "std", "a1", "a12", "a24", "ar", "orc", "c90", "c50")}
+        calibration_acc = {}
         clipped = 0
         for s in range(n_seeds):
             meta = {}
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 y, _ = simulate_by_key(key, df_base, n, bs, seed=s, meta=meta, **overrides)
-            orc = OracleDGP.forecast_path(meta, (0.05, 0.25, 0.50, 0.75, 0.95))
+            quantile_levels = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
+            orc = OracleDGP.forecast_path(meta, quantile_levels)
+            oracle_quantiles = np.column_stack(
+                [orc[f"P{int(tau * 100)}"] for tau in quantile_levels]
+            )
+            seed_calibration = calibration_coverage(oracle_quantiles, y, quantile_levels)
+            for name, value in seed_calibration.items():
+                calibration_acc.setdefault(name, []).append(value)
             acc["mean"].append(y.mean()); acc["std"].append(y.std(ddof=1))
             acc["a1"].append(_acf(y, 1)); acc["a12"].append(_acf(y, 12)); acc["a24"].append(_acf(y, 24))
             acc["ar"].append(_linear_ar_test_mae(y))
             acc["orc"].append(np.mean(np.abs(orc["P50"][ts] - y[ts])))
-            acc["c90"].append(np.mean((y >= orc["P5"]) & (y <= orc["P95"])))
-            acc["c50"].append(np.mean((y >= orc["P25"]) & (y <= orc["P75"])))
+            acc["c90"].append(seed_calibration["interval_coverage_P5_P95"])
+            acc["c50"].append(seed_calibration["interval_coverage_P25_P75"])
             clipped += int(meta["n_clipped"] > 0)
         r = {c: float(np.mean(v)) for c, v in acc.items()}
+        r.update({name: float(np.mean(values)) for name, values in calibration_acc.items()})
         rows[key] = r
         print(f"{SCENARIO_NAMES[key]:<44} | {r['mean']:>8,.0f} | {r['std']:>7,.0f} | {r['a1']:>5.2f} | "
               f"{r['a12']:>5.2f} | {r['a24']:>5.2f} | {r['ar']:>8,.0f} | {r['orc']:>7,.0f} | "
@@ -66,6 +76,23 @@ def run_monte_carlo_validation(df_base: pd.DataFrame, n_seeds: int = 100, base_s
     print("-" * len(hdr))
     print("AR24-MAE: MAE test của AR(24) tuyến tính fit trên 96 tháng đầu (độ dễ dự báo tuyến tính).")
     print("Orc-MAE : MAE test của median Oracle (cận dưới). Cov90/Cov50 kỳ vọng ~0.90/~0.50.")
+    calibration_hdr = (
+        f"{'Kịch bản':<12} | {'P5':>5} {'P10':>5} {'P25':>5} {'P50':>5} {'P75':>5} {'P90':>5} {'P95':>5} | "
+        f"{'Cov90':>5} {'W90':>8} | {'Cov80':>5} {'W80':>8} | {'Cov50':>5} {'W50':>8}"
+    )
+    print("\nOracle calibration coverage (quantile / central interval) and mean interval width")
+    print(calibration_hdr)
+    print("-" * len(calibration_hdr))
+    for key, r in rows.items():
+        quantile_coverages = " ".join(
+            f"{r[f'coverage_P{quantile}']:>5.3f}" for quantile in (5, 10, 25, 50, 75, 90, 95)
+        )
+        print(
+            f"{key.upper():<12} | {quantile_coverages} | "
+            f"{r['interval_coverage_P5_P95']:>5.3f} {r['mean_interval_width_P5_P95']:>8,.0f} | "
+            f"{r['interval_coverage_P10_P90']:>5.3f} {r['mean_interval_width_P10_P90']:>8,.0f} | "
+            f"{r['interval_coverage_P25_P75']:>5.3f} {r['mean_interval_width_P25_P75']:>8,.0f}"
+        )
     return rows
 
 
